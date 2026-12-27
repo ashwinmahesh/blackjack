@@ -69,7 +69,8 @@ type PlayerHand = {
 type GameState = {
   bankroll: number;
   startingBankroll: number;
-  currentBet: number;
+  handBets: number[];
+  selectedBetHand: number;
   sideBets: SideBets;
   roundSideBetOutcomes: SideBetOutcome[];
   seenCardCounts: SeenCardCounts;
@@ -245,8 +246,23 @@ function availableSideBetKeys(mode: GameMode): SideBetKey[] {
   return [...OPENING_SIDE_BET_KEYS];
 }
 
-function totalOpeningStake(mainBet: number, sideBets: SideBets, handCount: number) {
-  return (mainBet + sideBetStake(sideBets)) * handCount;
+function totalOpeningStake(handBets: number[], sideBets: SideBets) {
+  const sideStake = sideBetStake(sideBets);
+  return handBets.reduce((total, bet) => total + bet + sideStake, 0);
+}
+
+// Resizes the per-hand bets to the hand count (new spots copy the last bet) and,
+// when the total no longer fits the bankroll, caps each spot at an equal share.
+function fitHandBets(handBets: number[], handCount: number, bankroll: number, minimum: number) {
+  const fallback = handBets[handBets.length - 1] ?? minimum;
+  const resized = Array.from({ length: handCount }, (_, index) => handBets[index] ?? fallback);
+  if (resized.reduce((total, bet) => total + bet, 0) <= bankroll) return resized;
+  const affordableShare = Math.floor(bankroll / handCount / minimum) * minimum;
+  return resized.map((bet) => Math.min(bet, affordableShare));
+}
+
+function handBetsReady(handBets: number[], minimum: number) {
+  return handBets.length > 0 && handBets.every((bet) => bet >= minimum);
 }
 
 function roundTokenTotals(
@@ -1677,7 +1693,7 @@ export default function BlackjackGame() {
         : activeHand.cards.length === 2) &&
       !(game.mode === "doubleUp" && activeHand.splitAces) &&
       (game.mode === "freeBet" && isFreeDouble(activeHand.cards) ||
-        game.bankroll >= (activeHand.bet || activeHand.freeStake || game.currentBet)),
+        game.bankroll >= (activeHand.bet || activeHand.freeStake || selectedTable.minimum)),
   );
   const canDoubleUp = Boolean(game && activeHand && game.mode === "doubleUp" && game.phase === "playing" &&
     activeHand.cards.length === 2 && (!isBlackjack(activeHand.cards) || activeHand.fromSplit) &&
@@ -1692,7 +1708,7 @@ export default function BlackjackGame() {
   const splitAvailable = Boolean(
     splitPairAvailable && game && activeHand &&
       (game.mode === "freeBet" && isFreeSplit(activeHand.cards) ||
-        game.bankroll >= (activeHand.bet || activeHand.freeStake || game.currentBet)),
+        game.bankroll >= (activeHand.bet || activeHand.freeStake || selectedTable.minimum)),
   );
   const surrenderAvailable = Boolean(
     game &&
@@ -1967,14 +1983,17 @@ export default function BlackjackGame() {
     window.localStorage.setItem(SOLO_HAND_COUNT_KEY, String(handCount));
     setGame((current) => {
       if (!current || current.phase !== "betting") return current;
-      const maximumPerHand = Math.floor(current.bankroll / handCount);
-      const affordableBet =
-        Math.floor(maximumPerHand / selectedTable.minimum) * selectedTable.minimum;
-      const currentBet = Math.min(current.currentBet, affordableBet);
-      const sideBets = totalOpeningStake(currentBet, current.sideBets, handCount) <= current.bankroll
+      const handBets = fitHandBets(current.handBets, handCount, current.bankroll, selectedTable.minimum);
+      const sideBets = totalOpeningStake(handBets, current.sideBets) <= current.bankroll
         ? current.sideBets
         : { ...EMPTY_SIDE_BETS };
-      return { ...current, startingHandCount: handCount, currentBet, sideBets };
+      return {
+        ...current,
+        startingHandCount: handCount,
+        handBets,
+        selectedBetHand: Math.min(current.selectedBetHand, handCount - 1),
+        sideBets,
+      };
     });
   }
 
@@ -1995,7 +2014,8 @@ export default function BlackjackGame() {
     setGame({
       bankroll: startingBalance,
       startingBankroll: startingBalance,
-      currentBet: selectedTable.minimum,
+      handBets: Array.from({ length: soloHandCount }, () => selectedTable.minimum),
+      selectedBetHand: 0,
       sideBets: { ...EMPTY_SIDE_BETS },
       roundSideBetOutcomes: [],
       seenCardCounts: addSeenCards(emptySeenCardCounts(), [freshShoe.burnedCard]),
@@ -2021,12 +2041,47 @@ export default function BlackjackGame() {
     if (amount > 0) playCardSound("chip");
     setGame((current) => {
       if (!current || current.phase !== "betting") return current;
-      const nextBet = current.currentBet + amount;
-      if (
-        totalOpeningStake(nextBet, current.sideBets, current.startingHandCount) > current.bankroll ||
-        nextBet < 0
-      ) return current;
-      return { ...current, currentBet: nextBet };
+      const handIndex = Math.min(current.selectedBetHand, current.handBets.length - 1);
+      const nextBet = current.handBets[handIndex] + amount;
+      const handBets = current.handBets.map((bet, index) => index === handIndex ? nextBet : bet);
+      if (totalOpeningStake(handBets, current.sideBets) > current.bankroll || nextBet < 0) return current;
+      return { ...current, handBets };
+    });
+  }
+
+  function selectBetHand(handIndex: number) {
+    playCardSound("click");
+    setGame((current) => current && current.phase === "betting" && handIndex < current.handBets.length
+      ? { ...current, selectedBetHand: handIndex } : current);
+  }
+
+  function commitHandBet() {
+    const current = game;
+    if (
+      !current ||
+      current.phase !== "betting" ||
+      current.selectedBetHand >= current.handBets.length - 1 ||
+      current.handBets[current.selectedBetHand] < selectedTable.minimum
+    ) return;
+    playCardSound("chip");
+    setGame((latest) => latest && latest.phase === "betting" && latest.selectedBetHand < latest.handBets.length - 1
+      ? { ...latest, selectedBetHand: latest.selectedBetHand + 1 } : latest);
+  }
+
+  function clearAllHandBets() {
+    playCardSound("click");
+    setGame((current) => current && current.phase === "betting"
+      ? { ...current, handBets: current.handBets.map(() => 0), selectedBetHand: 0 } : current);
+  }
+
+  function matchAllHandBets() {
+    playCardSound("chip");
+    setGame((current) => {
+      if (!current || current.phase !== "betting") return current;
+      const amount = current.handBets[current.selectedBetHand] ?? 0;
+      const handBets = current.handBets.map(() => amount);
+      if (totalOpeningStake(handBets, current.sideBets) > current.bankroll) return current;
+      return { ...current, handBets };
     });
   }
 
@@ -2037,7 +2092,7 @@ export default function BlackjackGame() {
       const previewBets = { ...game.sideBets, [key]: nextValue };
       if (
         nextValue > currentValue &&
-        totalOpeningStake(game.currentBet, previewBets, game.startingHandCount) <= game.bankroll
+        totalOpeningStake(game.handBets, previewBets) <= game.bankroll
       ) {
         playCardSound("chip");
       }
@@ -2047,7 +2102,7 @@ export default function BlackjackGame() {
       const valueIndex = sideBetValues.indexOf(current.sideBets[key]);
       const nextValue = sideBetValues[(valueIndex + 1) % sideBetValues.length];
       const sideBets = { ...current.sideBets, [key]: nextValue };
-      if (totalOpeningStake(current.currentBet, sideBets, current.startingHandCount) > current.bankroll) return current;
+      if (totalOpeningStake(current.handBets, sideBets) > current.bankroll) return current;
       return { ...current, sideBets };
     });
   }
@@ -2059,8 +2114,9 @@ export default function BlackjackGame() {
       burnRevealActive ||
       !current ||
       current.phase !== "betting" ||
-      current.currentBet < selectedTable.minimum ||
-      totalOpeningStake(current.currentBet, current.sideBets, handCount) > current.bankroll
+      current.handBets.length !== handCount ||
+      !handBetsReady(current.handBets, selectedTable.minimum) ||
+      totalOpeningStake(current.handBets, current.sideBets) > current.bankroll
     ) {
       return;
     }
@@ -2103,8 +2159,8 @@ export default function BlackjackGame() {
       dealSteps.push({ recipient: "dealer", card: holeCard, visible: false });
     }
 
-    const bet = current.currentBet;
-    const openingStake = totalOpeningStake(bet, current.sideBets, handCount);
+    const bets = [...current.handBets];
+    const openingStake = totalOpeningStake(bets, current.sideBets);
     const sideBetResults = playerCards.map((cards) =>
       current.mode === "doubleDownMadness" || current.mode === "breakout" || current.mode === "doubleUp"
         ? { payout: 0, outcomes: [] as SideBetOutcome[] }
@@ -2126,7 +2182,7 @@ export default function BlackjackGame() {
         ? addSeenCards(emptySeenCardCounts(), [freshShoe.burnedCard])
         : current.seenCardCounts,
       dealerHoleSeen: false,
-      hands: Array.from({ length: handCount }, () => ({
+      hands: bets.map((bet) => ({
         cards: [],
         bet,
         status: "active" as const,
@@ -2211,8 +2267,8 @@ export default function BlackjackGame() {
 
       await pause(280);
       if (gameRef.current?.phase !== "dealing" || gameRef.current.round !== dealRoundNumber) return;
-      const netProfit = playerCards.reduce((total, cards) => total +
-        settleBreakoutBet(cards, dealerCards, current.breakoutBet, bet).profit, 0);
+      const netProfit = playerCards.reduce((total, cards, handIndex) => total +
+        settleBreakoutBet(cards, dealerCards, current.breakoutBet, bets[handIndex]).profit, 0);
       const breakoutSideBetWins = playerCards.flatMap((cards, handIndex) =>
         settleFinalSideBets(cards, dealerCards, current.sideBets).outcomes
           .filter((outcome) => outcome.won)
@@ -2221,7 +2277,7 @@ export default function BlackjackGame() {
       );
       setGame((latest) => latest && latest.phase === "dealing" && latest.round === dealRoundNumber
         ? settleBreakoutRound({ ...latest, dealer: [...dealerCards], shoe: [...breakoutShoe],
-            hands: playerCards.map((cards) => ({ cards: [...cards], bet, status: "standing" as const })),
+            hands: playerCards.map((cards, handIndex) => ({ cards: [...cards], bet: bets[handIndex], status: "standing" as const })),
             dealerHoleSeen: true, roundSideBetOutcomes: [] })
         : latest);
       if (netProfit > 0) playCardSound(playerCards.some(isBlackjack) ? "blackjack" : "win");
@@ -2268,7 +2324,7 @@ export default function BlackjackGame() {
             ...latest,
             roundSideBetOutcomes: playerCards.flatMap((cards) =>
               settleFinalSideBets(cards, dealerCards, latest.sideBets).outcomes),
-            hands: playerCards.map((cards) => ({ cards, bet, status: "lost" as const, result: "DEALER BLACKJACK" })),
+            hands: playerCards.map((cards, handIndex) => ({ cards, bet: bets[handIndex], status: "lost" as const, result: "DEALER BLACKJACK" })),
             dealer: dealerCards,
             dealerHoleSeen: true,
             seenCardCounts: addSeenCards(latest.seenCardCounts, [dealerCards[1]]),
@@ -2279,7 +2335,7 @@ export default function BlackjackGame() {
         }
         return {
           ...latest,
-          hands: playerCards.map((cards) => ({ cards, bet, status: "active" as const })),
+          hands: playerCards.map((cards, handIndex) => ({ cards, bet: bets[handIndex], status: "active" as const })),
           dealer: dealerCards,
           phase: "playing",
           message: "One card to start — hit or double",
@@ -2287,7 +2343,7 @@ export default function BlackjackGame() {
       }
 
       if (dealerNatural) {
-        const naturalPushPayout = naturalCount * bet;
+        const naturalPushPayout = bets.reduce((total, bet, index) => total + (naturalHands[index] ? bet : 0), 0);
         const finalSideBets = latest.mode === "doubleUp"
           ? playerCards.map((cards) => settleFinalSideBets(cards, dealerCards, latest.sideBets)) : [];
         return {
@@ -2299,7 +2355,7 @@ export default function BlackjackGame() {
           seenCardCounts: addSeenCards(latest.seenCardCounts, [dealerCards[1]]),
           hands: playerCards.map((cards, index) => ({
             cards,
-            bet,
+            bet: bets[index],
             fromSplit: false,
             status: naturalHands[index] ? ("push" as const) : ("lost" as const),
             result: naturalHands[index] ? "PUSH" : "DEALER BLACKJACK",
@@ -2312,10 +2368,10 @@ export default function BlackjackGame() {
         };
       }
 
-      const naturalPayout = naturalCount * bet * 2.5;
+      const naturalPayout = bets.reduce((total, bet, index) => total + (naturalHands[index] ? bet * 2.5 : 0), 0);
       const hands: PlayerHand[] = playerCards.map((cards, index) => ({
         cards,
-        bet,
+        bet: bets[index],
         fromSplit: false,
         status: naturalHands[index] ? "won" : "active",
         result: naturalHands[index] ? "BLACKJACK" : undefined,
@@ -2417,7 +2473,7 @@ export default function BlackjackGame() {
       if (!current || current.phase !== "playing") return current;
       const hand = current.hands[current.activeHand];
       const freeDouble = current.mode === "freeBet" && isFreeDouble(hand.cards);
-      const paidDoubleStake = hand.bet || hand.freeStake || current.currentBet;
+      const paidDoubleStake = hand.bet || hand.freeStake || selectedTable.minimum;
       if (
         (current.mode === "doubleDownMadness"
           ? hand.cards.length < 1 || scoreHand(hand.cards).total >= 21
@@ -2438,7 +2494,7 @@ export default function BlackjackGame() {
           ...candidate,
           cards,
           bet: freeDouble ? candidate.bet : candidate.bet + paidDoubleStake,
-          freeStake: (candidate.freeStake ?? 0) + (freeDouble ? candidate.bet || candidate.freeStake || current.currentBet : 0),
+          freeStake: (candidate.freeStake ?? 0) + (freeDouble ? candidate.bet || candidate.freeStake || selectedTable.minimum : 0),
           status: busted ? ("busted" as const) : madnessNatural ? ("won" as const) : current.mode === "doubleDownMadness" && !singleAceDraw ? ("active" as const) : ("standing" as const),
           result: busted ? "BUST" : madnessNatural ? "BLACKJACK" : candidate.result,
         };
@@ -2472,7 +2528,7 @@ export default function BlackjackGame() {
         return current;
       }
       const freeSplit = current.mode === "freeBet" && isFreeSplit(original.cards);
-      const splitStake = original.bet || original.freeStake || current.currentBet;
+      const splitStake = original.bet || original.freeStake || selectedTable.minimum;
       if (!freeSplit && current.bankroll < splitStake) {
         return {
           ...current,
@@ -2565,12 +2621,10 @@ export default function BlackjackGame() {
         }
         const nextHandCount = soloHandCountRef.current;
         const freshShoe = createBurnedShoe(DECK_COUNT);
-        const affordableBet = Math.floor(
-          current.bankroll / nextHandCount / selectedTable.minimum,
-        ) * selectedTable.minimum;
         return {
           ...current,
-          currentBet: Math.min(current.currentBet, affordableBet),
+          handBets: fitHandBets(current.handBets, nextHandCount, current.bankroll, selectedTable.minimum),
+          selectedBetHand: Math.min(current.selectedBetHand, nextHandCount - 1),
           startingHandCount: nextHandCount,
           sideBets: { ...EMPTY_SIDE_BETS },
           seenCardCounts: addSeenCards(emptySeenCardCounts(), [freshShoe.burnedCard]),
@@ -2595,17 +2649,15 @@ export default function BlackjackGame() {
     setGame((current) => {
       if (!current) return current;
       const nextHandCount = soloHandCountRef.current;
-      const affordableBet = Math.floor(
-        current.bankroll / nextHandCount / selectedTable.minimum,
-      ) * selectedTable.minimum;
-      const currentBet = Math.min(current.currentBet, affordableBet);
+      const handBets = fitHandBets(current.handBets, nextHandCount, current.bankroll, selectedTable.minimum);
       const sideBets =
-        totalOpeningStake(currentBet, current.sideBets, nextHandCount) <= current.bankroll
+        totalOpeningStake(handBets, current.sideBets) <= current.bankroll
           ? current.sideBets
           : { ...EMPTY_SIDE_BETS };
       return {
         ...current,
-        currentBet,
+        handBets,
+        selectedBetHand: Math.min(current.selectedBetHand, nextHandCount - 1),
         sideBets,
         startingHandCount: nextHandCount,
         dealer: [],
@@ -2637,7 +2689,8 @@ export default function BlackjackGame() {
         ...current,
         bankroll: RESET_BALANCE,
         startingBankroll: RESET_BALANCE,
-        currentBet: selectedTable.minimum,
+        handBets: Array.from({ length: soloHandCountRef.current }, () => selectedTable.minimum),
+        selectedBetHand: 0,
         sideBets: { ...EMPTY_SIDE_BETS },
         seenCardCounts: freshShoe
           ? addSeenCards(emptySeenCardCounts(), [freshShoe.burnedCard])
@@ -3495,14 +3548,53 @@ export default function BlackjackGame() {
               ))
             ) : (
               <div className="betSpot">
-                <div className="betSpotRing">
-                  <span>{game.mode === "breakout" ? `Bet on ${game.breakoutBet}` : "Bet per hand"}</span>
-                  <ChipPile amount={game.currentBet} denominations={selectedTable.chips} />
-                  <strong>{tokenAmount(game.currentBet)}</strong>
-                  <small>
-                    {game.startingHandCount} {game.startingHandCount === 1 ? "hand" : "hands"} · {tokenAmount(totalOpeningStake(game.currentBet, game.sideBets, game.startingHandCount))} total
-                  </small>
-                </div>
+                {game.handBets.length === 1 ? (
+                  <div className="betSpotRing">
+                    <span>{game.mode === "breakout" ? `Bet on ${game.breakoutBet}` : "Your bet"}</span>
+                    <ChipPile amount={game.handBets[0]} denominations={selectedTable.chips} />
+                    <strong>{tokenAmount(game.handBets[0])}</strong>
+                    <small>1 hand · {tokenAmount(totalOpeningStake(game.handBets, game.sideBets))} total</small>
+                  </div>
+                ) : (
+                  <>
+                    <div className="betSpotRings" role="radiogroup" aria-label="Choose a hand to bet on">
+                      {game.handBets.map((bet, index) => (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={index === game.selectedBetHand}
+                          aria-label={`Hand ${index + 1}: ${bet} tokens`}
+                          key={index}
+                          className={`betSpotRing compact${index === game.selectedBetHand ? " selected" : ""}${bet < selectedTable.minimum ? " underMinimum" : ""}`}
+                          onClick={() => selectBetHand(index)}
+                        >
+                          <span>Hand {index + 1}</span>
+                          <ChipPile amount={bet} denominations={selectedTable.chips} />
+                          <strong>{tokenAmount(bet)}</strong>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="betSpotSummary">
+                      <small>
+                        {game.mode === "breakout" ? `Bet on ${game.breakoutBet} · ` : ""}
+                        {game.handBets.length} hands · {tokenAmount(totalOpeningStake(game.handBets, game.sideBets))} total
+                      </small>
+                      {game.handBets.some((bet) => bet !== game.handBets[game.selectedBetHand]) ? (
+                        <button
+                          type="button"
+                          className="matchBetsButton"
+                          onClick={matchAllHandBets}
+                          disabled={totalOpeningStake(
+                            game.handBets.map(() => game.handBets[game.selectedBetHand]),
+                            game.sideBets,
+                          ) > game.bankroll}
+                        >
+                          Same bet on all
+                        </button>
+                      ) : null}
+                    </div>
+                  </>
+                )}
                 {game.mode === "breakout" ? <BreakoutBetPicker value={game.breakoutBet}
                   onChange={(bet) => setGame((current) => current && current.phase === "betting"
                     ? { ...current, breakoutBet: bet } : current)} /> : null}
@@ -3530,7 +3622,7 @@ export default function BlackjackGame() {
           <div className="controlDock">
             {game.phase === "betting" ? (
               <div className="betControls">
-                <div className="chipRow" aria-label="Add to bet">
+                <div className="chipRow" aria-label={game.handBets.length > 1 ? `Add to hand ${game.selectedBetHand + 1} bet` : "Add to bet"}>
                   {selectedTable.chips.map((value) => (
                     <button
                       type="button"
@@ -3538,40 +3630,74 @@ export default function BlackjackGame() {
                       className={`betChip ${chipValueClass(value)}`}
                       onClick={() => changeBet(value)}
                       disabled={totalOpeningStake(
-                        game.currentBet + value,
+                        game.handBets.map((bet, index) => index === game.selectedBetHand ? bet + value : bet),
                         game.sideBets,
-                        game.startingHandCount,
                       ) > game.bankroll}
-                      aria-label={`Add ${value} tokens`}
+                      aria-label={game.handBets.length > 1
+                        ? `Add ${value} tokens to hand ${game.selectedBetHand + 1}`
+                        : `Add ${value} tokens`}
                     >
                       <i /><strong>{value}</strong>
                     </button>
                   ))}
                 </div>
-                <button
-                  className="textControl"
-                  type="button"
-                  onClick={() => changeBet(-game.currentBet)}
-                  disabled={game.currentBet === 0}
-                >
-                  Clear
-                </button>
-                <button
+                {game.handBets.length > 1 ? (
+                  <div className="clearControls">
+                    <button
+                      className="textControl"
+                      type="button"
+                      onClick={() => changeBet(-(game.handBets[game.selectedBetHand] ?? 0))}
+                      disabled={!game.handBets[game.selectedBetHand]}
+                      aria-label={`Clear hand ${game.selectedBetHand + 1} bet`}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      className="textControl"
+                      type="button"
+                      onClick={clearAllHandBets}
+                      disabled={game.handBets.every((bet) => bet === 0) && game.selectedBetHand === 0}
+                      aria-label="Clear every hand's bet and go back to hand 1"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    className="textControl"
+                    type="button"
+                    onClick={() => changeBet(-(game.handBets[0] ?? 0))}
+                    disabled={!game.handBets[0]}
+                  >
+                    Clear
+                  </button>
+                )}
+                {!tableBusted && game.selectedBetHand < game.handBets.length - 1 ? (
+                  <button
+                    className="dealButton nextHandBetButton"
+                    type="button"
+                    onClick={commitHandBet}
+                    disabled={(game.handBets[game.selectedBetHand] ?? 0) < selectedTable.minimum}
+                    aria-label={`Lock in hand ${game.selectedBetHand + 1} bet and go to hand ${game.selectedBetHand + 2}`}
+                  >
+                    Next hand<span>→</span>
+                  </button>
+                ) : <button
                   className="dealButton"
                   type="button"
                   onClick={tableBusted ? resetTableBankroll : dealRound}
                   disabled={
                     !tableBusted && (
                       burnRevealActive ||
-                      game.currentBet < selectedTable.minimum ||
-                      totalOpeningStake(game.currentBet, game.sideBets, game.startingHandCount) > game.bankroll
+                      !handBetsReady(game.handBets, selectedTable.minimum) ||
+                      totalOpeningStake(game.handBets, game.sideBets) > game.bankroll
                     )
                   }
                 >
                   {tableBusted
                     ? "Reset"
                     : <>Deal {game.startingHandCount === 1 ? "cards" : `${game.startingHandCount} hands`}<span>→</span></>}
-                </button>
+                </button>}
               </div>
             ) : game.phase === "playing" ? (
               <div className={`playControls${game.mode === "doubleDownMadness" ? " madnessControls" : game.mode === "doubleUp" ? " doubleUpControls" : ""}`}>
@@ -3600,7 +3726,7 @@ export default function BlackjackGame() {
                   disabled={!splitPairAvailable}
                   title={
                     splitPairAvailable && !splitAvailable && activeHand
-                      ? `Requires ${tokenAmount(activeHand.bet || activeHand.freeStake || game.currentBet)} tokens for the matching wager`
+                      ? `Requires ${tokenAmount(activeHand.bet || activeHand.freeStake || selectedTable.minimum)} tokens for the matching wager`
                       : undefined
                   }
                 >
